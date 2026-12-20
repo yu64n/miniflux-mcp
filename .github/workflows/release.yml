@@ -1,0 +1,73 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Stable version tag (e.g. v1.2.3)
+        type: string
+        required: true
+
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check branch and version
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$GITHUB_REF" == refs/heads/main ]] || { echo "Select main"; exit 1; }
+          number='(0|[1-9][0-9]*)'
+          [[ "$TAG" =~ ^v$number\.$number\.$number$ ]] || { echo "Expected vMAJOR.MINOR.PATCH"; exit 1; }
+
+  ci:
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    env:
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+      - name: Check for existing releases
+        shell: bash
+        run: |
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq "$TAG" <<< "$tags"; then
+            echo "Release already exists"
+            exit 1
+          fi
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}:$TAG" >> "$GITHUB_ENV"
+      - name: Build image
+        run: docker build --platform linux/amd64 -t "$IMAGE" .
+      - name: Create lightweight tag or verify existing commit
+        run: |
+          ref="refs/tags/$TAG"
+          existing=$(git ls-remote origin "$ref")
+          if [[ -n "$existing" ]]; then
+            git fetch --no-tags origin "$ref"
+            [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" == "$GITHUB_SHA" ]] || { echo "Tag points elsewhere"; exit 1; }
+          else
+            git push origin "$GITHUB_SHA:$ref"
+          fi
+      - name: Push versioned image
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+      - name: Publish release
+        run: gh release create "$TAG" --verify-tag --generate-notes --notes "Docker image \`$IMAGE\`"
