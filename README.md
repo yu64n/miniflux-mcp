@@ -88,13 +88,21 @@ limit は 1〜100（既定 100）、offset は 0 以上（既定 0）です。en
 
 ## 開発と CI
 
+| ディレクトリ | 役割 |
+|---|---|
+| `cmd/miniflux-mcp` | サーバーの起動・終了と各パッケージの組み立て |
+| `internal/config` | 環境変数の読み込みと検証 |
+| `internal/server` | HTTP、ステートレスな MCP 通信、キャンセルの伝播、ヘルスチェック |
+| `internal/tools` | ツールの登録、入力スキーマ、Miniflux API 呼び出し |
+| `internal/markdown` | HTML の Markdown 変換、本文の分割、版の照合 |
+
 | コマンド | 内容 |
 |---|---|
 | `make` / `make help` | ターゲット一覧 |
 | `make fmt` | `go fmt ./...` |
 | `make lint` | `golangci-lint run ./...` |
 | `make test` | `go test -race ./...` |
-| `make build` | `go build ./...` |
+| `make build` | `go build ./...` で全パッケージを確認し、`./miniflux-mcp` を生成 |
 | `make check` | lint、test、build を実行。自動整形なし |
 
 テストは httptest で Miniflux と MCP の HTTP 通信を検証します。実アカウントは不要です。CI は全ブランチ向け PR の作成、更新、再オープン、レビュー準備完了時と main への push 時に、lint と test・build を並列に実行します。権限は contents: read のみです。

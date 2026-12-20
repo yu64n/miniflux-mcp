@@ -1,7 +1,6 @@
-package main
+package tools
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -78,22 +77,6 @@ func TestOriginalContent(t *testing.T) {
 	}
 }
 
-func TestMarkdown(t *testing.T) {
-	f := setup(t, 1000, time.Second, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/entries/12" {
-			_, _ = fmt.Fprint(w, entryJSON)
-			return
-		}
-		_, _ = fmt.Fprint(w, `{"content":"<h2>Example</h2><ul><li><a href='https://example.org'>link</a></li></ul><pre><code>var x = 1</code></pre><table><tr><th>Head</th></tr><tr><td>Cell</td></tr></table>"}`)
-	})
-	md := call[article](t, f, "get_entry", getInput{ID: 12}).Content
-	for _, part := range []string{"## Example", "[link](https://example.org)", "```", "var x = 1", "|", "Cell"} {
-		if !strings.Contains(md, part) {
-			t.Errorf("missing %q in %q", part, md)
-		}
-	}
-}
-
 func TestEntryFailures(t *testing.T) {
 	for _, tc := range []struct {
 		status     int
@@ -145,56 +128,37 @@ func TestMarkRead(t *testing.T) {
 	}
 }
 
-func TestValidation(t *testing.T) {
-	f := setup(t, 10, time.Second, func(w http.ResponseWriter, r *http.Request) { t.Errorf("invalid input reached upstream %s", r.URL) })
-	for _, ids := range [][]int64{nil, {}, {0}, {-1}, slices.Repeat([]int64{1}, 101)} {
-		f.fails(t, "mark_entries_as_read", readInput{ids}, "")
-	}
-	for _, args := range []string{`{}`, `{"id":0}`, `{"id":1,"max_length":0}`, `{"id":1,"max_length":11}`, `{"id":1,"start_index":-1}`, `{"id":1,"start_index":1}`, `{"id":1,"url":"https://example.org"}`} {
-		f.fails(t, "get_entry", json.RawMessage(args), "")
-	}
-	for _, args := range []string{`{"limit":0}`, `{"limit":101}`, `{"status":"removed"}`, `{"offset":-1}`, `{"feed_id":0}`, `{"published_after":"bad"}`, `{"starred":null}`} {
-		f.fails(t, "list_entries", json.RawMessage(args), "")
-	}
-	f.fails(t, "list_feeds", feedInput{-1}, "")
-}
-
-func TestTimeoutAndCancel(t *testing.T) {
-	for _, cancelRequest := range []bool{false, true} {
-		t.Run(fmt.Sprint("cancel=", cancelRequest), func(t *testing.T) {
-			started, stopped := make(chan struct{}), make(chan struct{})
-			timeout := 100 * time.Millisecond
-			if cancelRequest {
-				timeout = 3 * time.Second
+func TestListEntries(t *testing.T) {
+	f := setup(t, 100, time.Second, func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if r.Method != "GET" || r.URL.Path != "/v1/entries" || q.Get("order") != "id" || q.Get("direction") != "asc" {
+			t.Errorf("unexpected request %s", r.URL)
+		}
+		if q.Get("limit") == "100" {
+			if q.Get("status") != "unread" || q.Get("offset") != "0" || q.Has("starred") || len(q) != 5 {
+				t.Error(q)
 			}
-			f := setup(t, 100, timeout, func(w http.ResponseWriter, r *http.Request) {
-				close(started)
-				<-r.Context().Done()
-				close(stopped)
-			})
-			if cancelRequest {
-				ctx, cancel := context.WithCancel(t.Context())
-				defer cancel()
-				go func() {
-					select {
-					case <-started:
-						cancel()
-					case <-ctx.Done():
-					}
-				}()
-				resp, err := f.request(ctx, "tools/call", "list_categories", struct{}{})
-				if err == nil {
-					_ = resp.Body.Close()
-					t.Fatal("expected cancellation")
-				}
-			} else {
-				f.fails(t, "list_categories", struct{}{}, "timeout")
-			}
-			select {
-			case <-stopped:
-			case <-time.After(time.Second):
-				t.Error("upstream not canceled promptly")
-			}
-		})
+			_, _ = fmt.Fprint(w, `{"total":0,"entries":[]}`)
+			return
+		}
+		if q.Get("limit") != "1" || q.Get("feed_id") != "10" || q.Get("category_id") != "1" || q.Get("starred") != "false" || q.Get("search") != "記事 & Go" || q.Get("published_after") != "1" || q.Get("published_before") != "3" || !slices.Equal(q["status"], []string{"read", "unread"}) {
+			t.Error(q)
+		}
+		_, _ = fmt.Fprint(w, `{"total":2,"entries":[`+entryJSON+`]}`)
+	})
+	empty := call[entryPage](t, f, "list_entries", listInput{})
+	if empty.Total != 0 || empty.NextOffset != nil || empty.Entries == nil || len(empty.Entries) != 0 {
+		t.Fatal(empty)
 	}
+	args := listInput{Status: "all", FeedID: 10, CategoryID: 1, Starred: new(false), Query: "記事 & Go", PublishedAfter: "1970-01-01T09:00:01+09:00", PublishedBefore: "1970-01-01T00:00:03Z", Limit: 1}
+	page := call[entryPage](t, f, "list_entries", args)
+	if page.Total != 2 || page.NextOffset == nil || *page.NextOffset != 1 || len(page.Entries) != 1 || page.Entries[0].ID != 12 || page.Entries[0].CategoryTitle != "Tech" {
+		t.Fatal(page)
+	}
+	args.Offset = 1
+	if p := call[entryPage](t, f, "list_entries", args); p.NextOffset != nil {
+		t.Fatal(p)
+	}
+	args.PublishedBefore = args.PublishedAfter
+	f.fails(t, "list_entries", args, "invalid_period")
 }

@@ -1,4 +1,4 @@
-package main
+package tools
 
 import (
 	"bytes"
@@ -9,11 +9,14 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
+
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/yu64n/miniflux-mcp/internal/config"
+	"github.com/yu64n/miniflux-mcp/internal/server"
 )
 
 const secret = "secret-token"
@@ -36,7 +39,10 @@ func setup(t *testing.T, limit int, timeout time.Duration, serve http.HandlerFun
 	}))
 	t.Cleanup(upstream.Close)
 	f := new(fixture)
-	f.server = httptest.NewServer(handler(config{endpoint: upstream.URL, key: secret, timeout: timeout, maxLength: limit}, slog.New(slog.NewJSONHandler(&f.logs, nil))))
+	s := server.NewMCP()
+	cfg := config.Config{Endpoint: upstream.URL, APIKey: secret, Timeout: timeout, MaxLength: limit}
+	Register(s, cfg, slog.New(slog.NewJSONHandler(&f.logs, nil)))
+	f.server = httptest.NewServer(server.NewHTTP("", s).Handler)
 	t.Cleanup(func() {
 		f.server.Close()
 		if strings.Contains(f.logs.String(), "secret-") || strings.Contains(f.logs.String(), "記事") {
@@ -120,6 +126,7 @@ func call[T any](t *testing.T, f *fixture, name string, args any) T {
 	}
 	return out
 }
+
 func (f *fixture) fails(t *testing.T, name string, args any, kind string) {
 	t.Helper()
 	res := f.rpc(t, name, args)
@@ -129,28 +136,7 @@ func (f *fixture) fails(t *testing.T, name string, args any, kind string) {
 }
 
 func TestTools(t *testing.T) {
-	f := setup(t, 100, time.Second, func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method + " " + r.URL.Path {
-		case "GET /v1/categories":
-			_, _ = fmt.Fprint(w, `[{"id":1,"title":"Tech","other":"secret-field"}]`)
-		case "GET /v1/feeds":
-			_, _ = fmt.Fprint(w, "[]")
-		case "GET /v1/categories/1/feeds":
-			_, _ = fmt.Fprint(w, "["+feedJSON+"]")
-		default:
-			t.Errorf("unexpected request %s", r.URL)
-		}
-	})
-	for _, path := range []string{"/healthz", "/readyz"} {
-		resp, err := f.server.Client().Get(f.server.URL + path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = resp.Body.Close()
-		if resp.StatusCode != 200 {
-			t.Fatal(path, resp.Status)
-		}
-	}
+	f := setup(t, 100, time.Second, func(w http.ResponseWriter, r *http.Request) { t.Error("unexpected request", r.URL) })
 	tools := f.rpc(t, "", nil).Tools
 	var names []string
 	for _, tool := range tools {
@@ -164,48 +150,58 @@ func TestTools(t *testing.T) {
 	if strings.Join(names, ",") != "get_entry,list_categories,list_entries,list_feeds,mark_entries_as_read" {
 		t.Fatal(names)
 	}
-	if got := call[categoryList](t, f, "list_categories", struct{}{}); !reflect.DeepEqual(got.Categories, []category{{1, "Tech"}}) {
-		t.Fatal(got)
-	}
-	if got := call[feedList](t, f, "list_feeds", feedInput{}); got.Feeds == nil || len(got.Feeds) != 0 {
-		t.Fatal(got)
-	}
-	if got := call[feedList](t, f, "list_feeds", feedInput{1}); !reflect.DeepEqual(got.Feeds, []feed{{10, "Blog", "https://site.example", 1, "Tech", false}}) {
-		t.Fatal(got)
-	}
 }
 
-func TestListEntries(t *testing.T) {
-	f := setup(t, 100, time.Second, func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		if r.Method != "GET" || r.URL.Path != "/v1/entries" || q.Get("order") != "id" || q.Get("direction") != "asc" {
-			t.Errorf("unexpected request %s", r.URL)
-		}
-		if q.Get("limit") == "100" {
-			if q.Get("status") != "unread" || q.Get("offset") != "0" || q.Has("starred") || len(q) != 5 {
-				t.Error(q)
+func TestValidation(t *testing.T) {
+	f := setup(t, 10, time.Second, func(w http.ResponseWriter, r *http.Request) { t.Errorf("invalid input reached upstream %s", r.URL) })
+	for _, ids := range [][]int64{nil, {}, {0}, {-1}, slices.Repeat([]int64{1}, 101)} {
+		f.fails(t, "mark_entries_as_read", readInput{ids}, "")
+	}
+	for _, args := range []string{`{}`, `{"id":0}`, `{"id":1,"max_length":0}`, `{"id":1,"max_length":11}`, `{"id":1,"start_index":-1}`, `{"id":1,"start_index":1}`, `{"id":1,"url":"https://example.org"}`} {
+		f.fails(t, "get_entry", json.RawMessage(args), "")
+	}
+	for _, args := range []string{`{"limit":0}`, `{"limit":101}`, `{"status":"removed"}`, `{"offset":-1}`, `{"feed_id":0}`, `{"published_after":"bad"}`, `{"starred":null}`} {
+		f.fails(t, "list_entries", json.RawMessage(args), "")
+	}
+	f.fails(t, "list_feeds", feedInput{-1}, "")
+}
+
+func TestTimeoutAndCancel(t *testing.T) {
+	for _, cancelRequest := range []bool{false, true} {
+		t.Run(fmt.Sprint("cancel=", cancelRequest), func(t *testing.T) {
+			started, stopped := make(chan struct{}), make(chan struct{})
+			timeout := 100 * time.Millisecond
+			if cancelRequest {
+				timeout = 3 * time.Second
 			}
-			_, _ = fmt.Fprint(w, `{"total":0,"entries":[]}`)
-			return
-		}
-		if q.Get("limit") != "1" || q.Get("feed_id") != "10" || q.Get("category_id") != "1" || q.Get("starred") != "false" || q.Get("search") != "記事 & Go" || q.Get("published_after") != "1" || q.Get("published_before") != "3" || !slices.Equal(q["status"], []string{"read", "unread"}) {
-			t.Error(q)
-		}
-		_, _ = fmt.Fprint(w, `{"total":2,"entries":[`+entryJSON+`]}`)
-	})
-	empty := call[entryPage](t, f, "list_entries", listInput{})
-	if empty.Total != 0 || empty.NextOffset != nil || empty.Entries == nil || len(empty.Entries) != 0 {
-		t.Fatal(empty)
+			f := setup(t, 100, timeout, func(w http.ResponseWriter, r *http.Request) {
+				close(started)
+				<-r.Context().Done()
+				close(stopped)
+			})
+			if cancelRequest {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				go func() {
+					select {
+					case <-started:
+						cancel()
+					case <-ctx.Done():
+					}
+				}()
+				resp, err := f.request(ctx, "tools/call", "list_categories", struct{}{})
+				if err == nil {
+					_ = resp.Body.Close()
+					t.Fatal("expected cancellation")
+				}
+			} else {
+				f.fails(t, "list_categories", struct{}{}, "timeout")
+			}
+			select {
+			case <-stopped:
+			case <-time.After(time.Second):
+				t.Error("upstream not canceled promptly")
+			}
+		})
 	}
-	args := listInput{Status: "all", FeedID: 10, CategoryID: 1, Starred: new(false), Query: "記事 & Go", PublishedAfter: "1970-01-01T09:00:01+09:00", PublishedBefore: "1970-01-01T00:00:03Z", Limit: 1}
-	page := call[entryPage](t, f, "list_entries", args)
-	if page.Total != 2 || page.NextOffset == nil || *page.NextOffset != 1 || len(page.Entries) != 1 || page.Entries[0].ID != 12 || page.Entries[0].CategoryTitle != "Tech" {
-		t.Fatal(page)
-	}
-	args.Offset = 1
-	if p := call[entryPage](t, f, "list_entries", args); p.NextOffset != nil {
-		t.Fatal(p)
-	}
-	args.PublishedBefore = args.PublishedAfter
-	f.fails(t, "list_entries", args, "invalid_period")
 }

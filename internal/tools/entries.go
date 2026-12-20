@@ -1,19 +1,14 @@
-package main
+package tools
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
-	"fmt"
 	"strconv"
-	"strings"
 	"time"
 
-	"github.com/JohannesKaufmann/html-to-markdown/v2/converter"
-	"github.com/JohannesKaufmann/html-to-markdown/v2/plugin/base"
-	"github.com/JohannesKaufmann/html-to-markdown/v2/plugin/commonmark"
-	"github.com/JohannesKaufmann/html-to-markdown/v2/plugin/table"
 	miniflux "miniflux.app/v2/client"
+
+	"github.com/yu64n/miniflux-mcp/internal/markdown"
 )
 
 type listInput struct {
@@ -152,30 +147,15 @@ func (a *app) getEntry(ctx context.Context, in getInput) (article, error) {
 	if err != nil {
 		return out, err
 	}
-	conv := converter.NewConverter(converter.WithPlugins(base.NewBasePlugin(), commonmark.NewCommonmarkPlugin(), table.NewTablePlugin()))
-	md, err := conv.ConvertString(html)
+	chunk, err := markdown.FromHTML(html, in.Start, in.MaxLength, in.Version)
 	if err != nil {
-		return out, errors.New("conversion_failed")
+		return out, err
 	}
-	if strings.TrimSpace(md) == "" {
-		return out, errors.New("empty_content")
-	}
-	version := fmt.Sprintf("%x", sha256.Sum256([]byte(md)))
-	if in.Version != "" && in.Version != version {
-		return out, errors.New("content_changed: restart from index zero without content_version")
-	}
-	runes := []rune(md)
-	if in.Start >= len(runes) {
-		return out, errors.New("invalid_input: start_index is outside the document")
-	}
-	end := in.Start + min(len(runes)-in.Start, in.MaxLength)
 	out = article{
 		ID: e.ID, Title: e.Title, URL: publicURL(e.URL), Author: e.Author,
 		FeedID: e.FeedID, FeedTitle: e.Feed.Title, PublishedAt: e.Date,
-		Content: string(runes[in.Start:end]), TotalLength: len(runes), Version: version,
-	}
-	if end < len(runes) {
-		out.NextIndex = &end
+		Content: chunk.Content, TotalLength: chunk.TotalLength,
+		NextIndex: chunk.NextIndex, Version: chunk.Version,
 	}
 	return out, nil
 }

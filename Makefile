@@ -19,5 +19,6 @@ test:
 
 build:
 	go build ./...
+	go build -o miniflux-mcp ./cmd/miniflux-mcp
 
 check: lint test build

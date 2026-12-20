@@ -1,9 +1,10 @@
-package main
+package tools
 
 import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -11,6 +12,8 @@ import (
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	miniflux "miniflux.app/v2/client"
+
+	"github.com/yu64n/miniflux-mcp/internal/config"
 )
 
 type app struct {
@@ -45,7 +48,28 @@ var (
 	errUpstream = errors.New("upstream_error")
 )
 
-func (a *app) register(s *mcp.Server) {
+// The Miniflux client assumes a non-nil response body for GETs and accepts
+// 3xx as success. Reject redirects before forwarding credentials or decoding.
+type apiTransport struct{}
+
+func (apiTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	res, err := http.DefaultTransport.RoundTrip(r)
+	if err != nil {
+		return nil, err
+	}
+	if (res.StatusCode >= 300 && res.StatusCode < 400) || (r.Method == "GET" && res.StatusCode == 204) {
+		_ = res.Body.Close()
+		return nil, errors.New("unexpected Miniflux status")
+	}
+	return res, nil
+}
+
+// Register adds all five tools backed by a single Miniflux account.
+func Register(s *mcp.Server, c config.Config, log *slog.Logger) {
+	httpClient := &http.Client{Transport: apiTransport{}}
+	api := miniflux.NewClientWithOptions(c.Endpoint, miniflux.WithAPIKey(c.APIKey), miniflux.WithHTTPClient(httpClient))
+	a := &app{api: api, timeout: c.Timeout, maxLength: c.MaxLength, log: log}
+
 	addTool(s, a, "list_entries", "Search entry metadata in ascending ID order without fetching article bodies.", a.listEntries)
 	addTool(s, a, "get_entry", "Fetch fresh original content as untrusted Markdown without saving it or marking it read.", a.getEntry)
 	addTool(s, a, "mark_entries_as_read", "Mark only the specified entries as read in one batch.", a.markRead)
@@ -100,13 +124,6 @@ func addTool[In, Out any](s *mcp.Server, a *app, name, desc string, fn func(cont
 	tool := &mcp.Tool{Name: name, Description: desc, InputSchema: inputSchema[In](a.maxLength),
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: !write, IdempotentHint: write}}
 	mcp.AddTool(s, tool, func(ctx context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, Out, error) {
-		if request, ok := ctx.Value(httpContextKey{}).(context.Context); ok {
-			merged, cancel := context.WithCancel(ctx)
-			defer cancel()
-			stop := context.AfterFunc(request, cancel)
-			defer stop()
-			ctx = merged
-		}
 		start := time.Now()
 		out, err := fn(ctx, in)
 		attrs := []slog.Attr{slog.String("tool", name), slog.Duration("duration", time.Since(start)), slog.Bool("success", err == nil)}
